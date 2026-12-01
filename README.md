@@ -91,7 +91,7 @@ here is revertable, if we can't create a new root, then we don’t even try to
 copy the new ``/boot`` files into ESP, just like if new ``/boot`` files can't
 be generated, then we don’t do anything with your current root.
 
-## Matinainer
+## Maintainer
 
 - Vasiliy Stelmachenok <venutureo@cachyos.org>
 
