@@ -404,8 +404,21 @@ function select_btrfs_snapshot() {
     local snapshots_or_error
     local selected
     local header="${1}"
+    local device toplevel error
 
-    if ! snapshots_or_error="$(get_btrfs_snapshots /sysroot)"; then
+    device="$(findmnt -vno SOURCE /sysroot)"
+    toplevel="$(mktemp -d -t toplevel.XXXXXX)"
+
+    # Snapshots may be stored outside of the root subvolume (e.g. @snapshots),
+    # so mount the top-level subvolume to be able to read their metadata
+    if ! error="$(mount -o ro,subvolid=5 "${device}" "${toplevel}" 2>&1)"; then
+        rmdir "${toplevel}"
+        show_error "Failed to mount Btrfs top-level subvolume" "${error}"
+        return 1
+    fi
+
+    if ! snapshots_or_error="$(get_btrfs_snapshots "${toplevel}")"; then
+        umount "${toplevel}" && rmdir "${toplevel}"
         show_error "Failed to get Btrfs snapshots" "${snapshots_or_error}"
         return 1
     fi
@@ -423,7 +436,7 @@ echo "Btrfs Subvolume ID: ${subvol_id}"
 echo "Date: ${date}"
 echo "Path: ${path}"
 
-snapper_info="/sysroot/${path%/snapshot}/info.xml"
+snapper_info="${FZF_SNAPSHOTS_ROOT}/${path%/snapshot}/info.xml"
 if [[ ! -e "${snapper_info}" ]]; then
     exit 0
 fi
@@ -447,9 +460,11 @@ EOF
 )"
     )
 
-    if ! selected="$(echo "${snapshots_or_error}" | fzf "${opts[@]}")"; then
-        return 1
+    if ! selected="$(echo "${snapshots_or_error}" | FZF_SNAPSHOTS_ROOT="${toplevel}" fzf "${opts[@]}")"; then
+        selected=""
     fi
+
+    umount "${toplevel}" && rmdir "${toplevel}"
 
     if [[ -z "$selected" ]]; then
         return 1
