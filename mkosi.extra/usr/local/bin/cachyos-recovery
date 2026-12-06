@@ -158,20 +158,21 @@ function mount_overlay() {
     return 0
 }
 
-# Make sure we're generating initramfs using snapshot configuration
-function mount_snapshot() {
-    local snapshot="$1"
-    local device="${2}"
-    local mountpoint="${3:-"/snapshot"}"
+function mount_root() {
+    local device="${1}"
+    local mountpoint="${2:-"/snapshot"}"
+    local flags="${3:-"ro"}"
     local error
 
-    if ! error="$(mkdir -p "${mountpoint}")"; then
-        echo "Failed to create mountpoint for snapshot ${snapshot}: ${error}"
-        return 1
+    if [[ ! -d "${mountpoint}" ]]; then
+        if ! error="$(mkdir -p "${mountpoint}")"; then
+            echo "Failed to create mountpoint ${mountpoint}: ${error}"
+            return 1
+        fi
     fi
 
-    if ! error="$(mount -o "ro,subvolid=${snapshot}" "${device}" "$mountpoint" 2>&1)"; then
-        echo "Failed to mount snapshot ${snapshot}: ${error}"
+    if ! error="$(mount -o "$flags" "$device" "$mountpoint" 2>&1)"; then
+        echo "Failed to mount root: ${error}"
         return 1
     fi
 
@@ -287,7 +288,7 @@ function boot_btrfs_snapshot() {
         die "Failed to get real device of root file system"
     fi
 
-    if ! error="$(mount_snapshot "${snapshot}" "${device}" "${mountpoint}")"; then
+    if ! error="$(mount_root "${device}" "${mountpoint}" "ro,subvolid=${snapshot}")"; then
         umount -R "${mountpoint}" || true
         show_error "Failed to mount snapshot directory" "${error}"
         return 1
@@ -1012,7 +1013,7 @@ function rollback_btrfs_snapshot() {
 
     # Stage 1: Try to check if we can regenerate all boot files before
     # restoring snapshot
-    if ! mount_snapshot "${snapshot}" "${device}" "${tmp}/snapshot"; then
+    if ! mount_root "${device}" "${tmp}/snapshot" "ro,subvolid=${snapshot}"; then
         error "Failed to mount snapshot"
         return 1
     fi
@@ -1123,25 +1124,97 @@ function system_reboot() {
 }
 
 function system_chroot() {
-    local error
+    local error \
+        subvol \
+        device \
+        fstype \
+        entry \
+        node \
+        mountpoint \
+        flags="rw"
+    local -a devices=()
 
     info "Chrooting into target system..."
 
+    device="$(findmnt -vno SOURCE /sysroot)"
+    fstype="$(findmnt -vno FSTYPE /sysroot)"
+
+    if [[ -z "$device" || ! -b "${device}" ]]; then
+        show_error "Failed to get real device of root file system" "No device found"
+        return 1
+    fi
+
+    if [[ "$fstype" == "btrfs" ]]; then
+        if ! subvol="$(btrfs inspect-internal rootid /sysroot 2>&1)"; then
+            show_error "Failed to get subvolume ID for /sysroot" "${subvol}"
+            return 1
+        fi
+
+        flags+=",subvolid=${subvol}"
+    fi
+
+    if ! mountpoint="$(mktemp -d -t chroot.XXXXXX 2>&1)"; then
+        show_error "Failed to generate chroot name" "$mountpoint"
+        return 1
+    fi
+
+    function _cleanup_chroot() {
+        if ! error="$(mount -o remount,ro /sysroot 2>&1)"; then
+            show_error "Failed to remount /sysroot as read-only" "${error}"
+        fi
+
+        if mountpoint -q "$mountpoint" 2>/dev/null; then
+            if ! error="$(umount -R "$mountpoint" 2>&1)"; then
+                show_error "Failed to unmount ${mountpoint}" "${error}"
+            else
+                rmdir "$mountpoint"
+            fi
+        else
+            rmdir "$mountpoint" || true
+        fi
+    }
+
+    trap '_cleanup_chroot' RETURN EXIT
+
+    # Needed for ext4 only
     if ! error="$(mount -o remount,rw /sysroot 2>&1)"; then
         show_error "Failed to remount /sysroot as writeable" "${error}"
         return 1
     fi
 
+    if ! error="$(mount_root "$device" "$mountpoint" "$flags")"; then
+        show_error "Failed to mount snapshot directory" "${error}"
+        return 1
+    fi
+
+    if ! error="$(chroot "${mountpoint}" mount -a 2>&1)"; then
+        show_error "Failed to mount other partitions in chroot, press to continue in chroot" "${error}"
+    fi
+
+    if ! error="$(
+        umount -R "${mountpoint}/dev" \
+            "${mountpoint}/run" \
+            "${mountpoint}/sys" \
+            "${mountpoint}/proc" 2>&1
+    )"; then
+        show_error "Failed to unmount auxiliary virtual file systems before booting root" "${error}"
+        return 1
+    fi
+
+    for entry in /sys/class/block/*; do
+        node="/dev/${entry##*/}"
+        [[ -b "$node" ]] && devices+=("--bind=$node")
+    done
+
+    [[ -d /dev/disk ]] && devices+=(--bind-ro=/dev/disk)
+    [[ -d /run/udev/data ]] && devices+=(--bind-ro=/run/udev/data)
+
     systemd-nspawn \
         --timezone=off \
         --resolv-conf=off \
+        "${devices[@]}" \
         --boot \
-        -D /sysroot || true
-
-    if ! error="$(mount -o remount,ro /sysroot 2>&1)"; then
-        show_error "Failed to remount /sysroot as read-only" "${error}"
-        return 1
-    fi
+        -D "$mountpoint" || true
 
     return 0
 }
