@@ -19,6 +19,47 @@ function is_efi() {
     [[ -d /sys/firmware/efi/efivars ]]
 }
 
+# Preserve the systemd parameters needed to reopen a detached LUKS root.
+# Return 1 for a regular header, 2 for an invalid detached configuration.
+function detached_luks_cmdline() {
+    local name="$1" cmdline="$2"
+    local arg uuid= data= header=
+    local -a args
+
+    read -r -a args <<< "$cmdline"
+    for arg in "${args[@]}"; do
+        if [[ "$arg" == rd.luks.name=*="${name}" ]]; then
+            uuid="${arg#rd.luks.name=}"
+            uuid="${uuid%=*}"
+            break
+        fi
+    done
+    [[ "$uuid" =~ ^[[:xdigit:]-]+$ ]] || return 1
+
+    for arg in "${args[@]}"; do
+        case "$arg" in
+            "rd.luks.data=$uuid="*) data="${arg#*=*=}" ;;
+            "rd.luks.options=$uuid="*header=*) header="${arg#*=*=}" ;;
+        esac
+    done
+    [[ -n "$header" ]] || return 1
+
+    if [[ ! "$header" =~ ^header=/[^,:[:space:]]+:PARTUUID=[[:xdigit:]-]+$ ]] ||
+       [[ ! "$data" =~ ^/dev/disk/by-partuuid/[[:xdigit:]-]+$ ]] ||
+       [[ ! -b "$data" ]]; then
+        echo "Detached LUKS recovery requires matching PARTUUID-based data and header devices" >&2
+        return 2
+    fi
+
+    if ! lsblk -nr -o TYPE,NAME "$data" | grep -Fx "crypt $name" >/dev/null; then
+        echo "Detached LUKS data partition does not back the active mapper $name" >&2
+        return 2
+    fi
+
+    printf 'cryptdevice=PARTUUID=%s:%s rd.luks.name=%s=%s rd.luks.data=%s=%s rd.luks.options=%s=%s' \
+        "${data##*/}" "$name" "$uuid" "$name" "$uuid" "$data" "$uuid" "$header"
+}
+
 # From systemd-boot-manager
 function generate_cmdline() {
     local srcdev \
@@ -27,10 +68,15 @@ function generate_cmdline() {
         srcdev_fsroot \
         root_fstype \
         cryptdevice_uuid \
+        cryptdevice \
+        detached_options \
+        detached_status \
         zpool \
         zpool_device \
         top_level_uuid \
-        options \
+        scan_device \
+        root_arg \
+        options= \
         keymap
 
     srcdev="$(findmnt -vno SOURCE /)"
@@ -45,16 +91,16 @@ function generate_cmdline() {
     fi
 
     if [[ -n "$srcdev_uuid" ]]; then
-        options="root=UUID=${srcdev_uuid}"
+        root_arg="root=UUID=${srcdev_uuid}"
     elif [[ -n "$srcdev_partuuid" ]]; then
-        options="root=PARTUUID=${srcdev_partuuid}"
+        root_arg="root=PARTUUID=${srcdev_partuuid}"
     else
-        options="root=${srcdev}"
+        root_arg="root=${srcdev}"
     fi
 
     case "${root_fstype}" in
         zfs)
-            options="zfs=${srcdev}"
+            root_arg="zfs=${srcdev}"
             ;;
         btrfs)
             options+=" rootflags=subvol=${srcdev_fsroot}"
@@ -69,18 +115,33 @@ function generate_cmdline() {
         top_level_uuid="$(lsblk -no UUID "${zpool_device}")"
     fi
 
+    scan_device="/dev/disk/by-uuid/$top_level_uuid"
+    if [[ "$root_fstype" != zfs && -b "$srcdev" ]]; then
+        scan_device="$srcdev"
+    fi
+
     while read -r devname devtype; do
         if [[ "$devtype" = "crypt" ]]; then
-            cryptdevice_uuid="$(blkid -o value -s UUID \
-                "$(cryptsetup status "${devname}" \
-                    | grep device \
-                    | awk '{print $2}'
-                )"
-            )"
-            options+=" cryptdevice=UUID=${cryptdevice_uuid}:${devname} rd.luks.name=${cryptdevice_uuid}=${devname}"
+            if detached_options="$(detached_luks_cmdline "$devname" "$(</proc/cmdline)")"; then
+                # The data device can expose the filesystem UUID after OPAL unlock.
+                root_arg="root=$srcdev"
+                options+=" $detached_options"
+            else
+                detached_status=$?
+                if (( detached_status != 1 )); then
+                    return 1
+                fi
+                cryptdevice="$(cryptsetup status "${devname}" | awk '$1 == "device:" { print $2 }')"
+                if ! cryptdevice_uuid="$(blkid -o value -s UUID -- "$cryptdevice")" ||
+                   [[ -z "$cryptdevice_uuid" ]]; then
+                    echo "Cannot identify the LUKS header for $devname" >&2
+                    return 1
+                fi
+                options+=" cryptdevice=UUID=${cryptdevice_uuid}:${devname} rd.luks.name=${cryptdevice_uuid}=${devname}"
+            fi
             break
         fi
-    done < <(lsblk -nslo NAME,TYPE /dev/disk/by-uuid/"${top_level_uuid}" 2>/dev/null)
+    done < <(lsblk -nslo NAME,TYPE "$scan_device" 2>/dev/null)
 
     if keymap="$(grep -Pox "KEYMAP=\K(.*)" /etc/vconsole.conf | tail -n1 2>/dev/null)"; then
         if [[ -n "$keymap" && "$keymap" != "(unset)" ]]; then
@@ -88,7 +149,7 @@ function generate_cmdline() {
         fi
     fi
 
-    echo "${options}"
+    echo "${root_arg}${options}"
 }
 
 function find_recovery_entry() {
