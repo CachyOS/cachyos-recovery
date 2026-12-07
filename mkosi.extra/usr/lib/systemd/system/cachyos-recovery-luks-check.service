@@ -1,0 +1,13 @@
+[Unit]
+Description=Check Recovery LUKS partition identifiers
+DefaultDependencies=no
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+OnFailure=emergency.target
+OnFailureJobMode=replace-irreversibly
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/cachyos-recovery-luks-check
+StandardError=journal+console
+RemainAfterExit=yes

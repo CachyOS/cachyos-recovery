@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+read -r -a cmdline < /proc/cmdline
+
+for arg in "${cmdline[@]}"; do
+    [[ "$arg" =~ ^rd\.luks\.options=([[:xdigit:]-]+)=(.*)$ ]] || continue
+    uuid="${BASH_REMATCH[1]}"
+    options="${BASH_REMATCH[2]}"
+    if [[ "$options" =~ (^|,)header=(/[^,:[:space:]]+):PARTUUID=([[:xdigit:]-]+)(,|$) ]]; then
+        header_path="${BASH_REMATCH[2]}"
+        header_partuuid="${BASH_REMATCH[3]}"
+        break
+    fi
+done
+[[ -n ${header_partuuid:-} ]] || exit 0
+
+if [[ $# != 0 ]]; then
+    name="$1"
+    for arg in "${cmdline[@]}"; do
+        [[ "$arg" == "rd.luks.name=$uuid=$name" ]] || continue
+        directory="/run/systemd/cryptsetup/headerdev-$name"
+        if ! resolved="$(realpath -e -- "$directory$header_path")" ||
+           [[ "$resolved" != "$directory/"* || ! -f "$resolved" ]] ||
+           [[ "$(cryptsetup luksUUID "$resolved")" != "$uuid" ]]; then
+            echo "Recovery LUKS header is missing or does not match $uuid" >&2
+            exit 1
+        fi
+        break
+    done
+    exit 0
+fi
+
+if ! udevadm wait --timeout=20 "/dev/disk/by-partuuid/$header_partuuid"; then
+    echo "Recovery LUKS header partition $header_partuuid did not appear" >&2
+    exit 1
+fi
+udevadm settle --timeout=10
+
+partitions="$(lsblk -nro PARTUUID,PATH)"
+for arg in "PARTUUID=$header_partuuid" "${cmdline[@]}"; do
+    case "$arg" in
+        PARTUUID=*) partuuid="${arg#PARTUUID=}" ;;
+        cryptdevice=PARTUUID=*) partuuid="${arg#cryptdevice=PARTUUID=}"; partuuid="${partuuid%%:*}" ;;
+        *) continue ;;
+    esac
+
+    matches="$(awk -v uuid="$partuuid" 'tolower($1) == tolower(uuid) && NF == 2 { print $2 }' <<< "$partitions" | sort -u)"
+    if [[ -z "$matches" || "$matches" == *$'\n'* ]]; then
+        echo "Recovery LUKS PARTUUID $partuuid must identify exactly one partition" >&2
+        exit 1
+    fi
+done
+
+if [[ "$(blkid -p -s TYPE -o value -- "/dev/disk/by-partuuid/$header_partuuid")" != vfat ]]; then
+    echo "The Recovery LUKS header partition must use VFAT" >&2
+    exit 1
+fi
