@@ -19,11 +19,32 @@ function is_efi() {
     [[ -d /sys/firmware/efi/efivars ]]
 }
 
+function detached_luks_device() {
+    local selector="$1" device
+
+    case "$selector" in
+        UUID=*|PARTUUID=*|LABEL=*|PARTLABEL=*)
+            device="$(blkid -c /dev/null -t "$selector" -o device)" || return 1
+            ;;
+        /dev/*)
+            device="$selector"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    [[ "$device" != *$'\n'* && -b "$device" ]] || return 1
+    printf '%s\n' "$device"
+}
+
 # Preserve the systemd parameters needed to reopen a detached LUKS root.
 # Return 1 for a regular header, 2 for an invalid detached configuration.
 function detached_luks_cmdline() {
     local name="$1" cmdline="$2"
     local arg uuid= data= header=
+    local data_device header_device data_partuuid header_partuuid
+    local header_path header_selector fsroot mountpoint resolved mounted=0
     local -a args
 
     read -r -a args <<< "$cmdline"
@@ -44,20 +65,47 @@ function detached_luks_cmdline() {
     done
     [[ -n "$header" ]] || return 1
 
-    if [[ ! "$header" =~ ^header=/[^,:[:space:]]+:PARTUUID=[[:xdigit:]-]+$ ]] ||
-       [[ ! "$data" =~ ^/dev/disk/by-partuuid/[[:xdigit:]-]+$ ]] ||
-       [[ ! -b "$data" ]]; then
-        echo "Detached LUKS recovery requires matching PARTUUID-based data and header devices" >&2
+    if [[ ! "$header" =~ ^header=(/[^,:[:space:]]+):([^,:[:space:]]+)$ ]]; then
+        echo "Expected a detached LUKS header file on a separate partition" >&2
+        return 2
+    fi
+    header_path="${BASH_REMATCH[1]}"
+    header_selector="${BASH_REMATCH[2]}"
+
+    if ! data_device="$(detached_luks_device "$data")" ||
+       ! header_device="$(detached_luks_device "$header_selector")"; then
+        echo "Detached LUKS data and header selectors must each identify one block device" >&2
         return 2
     fi
 
-    if ! lsblk -nr -o TYPE,NAME "$data" | grep -Fx "crypt $name" >/dev/null; then
+    if ! lsblk -nr -o TYPE,NAME "$data_device" | grep -Fx "crypt $name" >/dev/null; then
         echo "Detached LUKS data partition does not back the active mapper $name" >&2
         return 2
     fi
 
-    printf 'cryptdevice=PARTUUID=%s:%s rd.luks.name=%s=%s rd.luks.data=%s=%s rd.luks.options=%s=%s' \
-        "${data##*/}" "$name" "$uuid" "$name" "$uuid" "$data" "$uuid" "$header"
+    while read -r fsroot mountpoint; do
+        [[ "$fsroot" == / ]] || continue
+        mounted=1
+        if resolved="$(realpath -e -- "${mountpoint%/}$header_path")" &&
+           [[ "$resolved" == "${mountpoint%/}/"* && -f "$resolved" ]]; then
+            mounted=0
+            break
+        fi
+    done < <(findmnt -ln -o FSROOT,TARGET --source "$header_device")
+    if (( mounted )); then
+        echo "Detached LUKS header file is missing or outside its mounted filesystem" >&2
+        return 2
+    fi
+
+    data_partuuid="$(lsblk -dnro PARTUUID "$data_device")"
+    header_partuuid="$(lsblk -dnro PARTUUID "$header_device")"
+    if [[ ! "$data_partuuid" =~ ^[[:xdigit:]-]+$ || ! "$header_partuuid" =~ ^[[:xdigit:]-]+$ ]]; then
+        echo "Detached LUKS data and header devices must have partition UUIDs" >&2
+        return 2
+    fi
+
+    printf 'cryptdevice=PARTUUID=%s:%s rd.luks.name=%s=%s rd.luks.data=%s=/dev/disk/by-partuuid/%s rd.luks.options=%s=header=%s:PARTUUID=%s' \
+        "$data_partuuid" "$name" "$uuid" "$name" "$uuid" "$data_partuuid" "$uuid" "$header_path" "$header_partuuid"
 }
 
 # From systemd-boot-manager
@@ -400,6 +448,11 @@ function install_recovery_efi() {
         return 1
     fi
 
+    if ! cmdline="$(generate_cmdline)" || [[ -z "$cmdline" ]]; then
+        echo "Failed to generate recovery kernel command line" >&2
+        return 1
+    fi
+
     if [[ ! -d "${esp}/EFI/Linux" ]]; then
         mkdir -p "${esp}/EFI/Linux"
     fi
@@ -420,11 +473,6 @@ function install_recovery_efi() {
 
     if ! mkdir -p "${target}.extra.d"; then
         echo "Failed to create addon directory for CachyOS recovery" >&2
-        return 1
-    fi
-
-    if ! cmdline="$(generate_cmdline)" || [[ -z "$cmdline" ]]; then
-        echo "Failed to generate recovery kernel command line" >&2
         return 1
     fi
 
