@@ -33,10 +33,12 @@ function parse_root() {
     echo "${device:-}"
 }
 
-function unlock_luks() {
+function unlock_luks() (
     local device="${1}"
     local name="${2}"
     local -i unlocked=0
+    local header_spec="${3:-}" expected_uuid="${4:-}" header_path header_part header_mount resolved
+    local -a options=()
 
     if [[ -z "${device:-}" || ! -b "${device:-}" ]]; then
         echo "Failed to find LUKS device" >&2
@@ -53,8 +55,36 @@ function unlock_luks() {
         return 0
     fi
 
+    if [[ -n "$header_spec" ]]; then
+        if [[ ! "$header_spec" =~ ^(/[^,:[:space:]]+):PARTUUID=([[:xdigit:]-]+)$ ]]; then
+            echo "Invalid detached LUKS header location" >&2
+            return 1
+        fi
+        header_path="${BASH_REMATCH[1]}"
+        header_part="/dev/disk/by-partuuid/${BASH_REMATCH[2]}"
+
+        udevadm wait --timeout=30 "$header_part" || return 1
+        header_mount="$(mktemp -d /tmp/recovery-luks-header.XXXXXX)" || return 1
+        if ! mount -t vfat -o ro,nosuid,nodev,noexec -- "$header_part" "$header_mount"; then
+            rmdir -- "$header_mount"
+            return 1
+        fi
+        trap 'umount -- "$header_mount"; rmdir -- "$header_mount"' EXIT
+
+        if ! resolved="$(realpath -e -- "$header_mount$header_path")" ||
+           [[ "$resolved" != "$header_mount/"* || ! -f "$resolved" ]]; then
+            echo "Detached LUKS header file is missing or outside its partition" >&2
+            return 1
+        fi
+        if [[ "$(cryptsetup luksUUID "$resolved")" != "$expected_uuid" ]]; then
+            echo "Detached LUKS header UUID does not match the root mapper" >&2
+            return 1
+        fi
+        options=(--header "$resolved")
+    fi
+
     for ((i=0; i < 5; i++)); do
-        if ! cryptsetup open "$device" "$name" < /dev/tty1; then
+        if ! cryptsetup open "${options[@]}" "$device" "$name" < /dev/tty1; then
             echo "Failed to unlock LUKS device, wrong password?" >&2
             sleep 1
         else
@@ -70,14 +100,44 @@ function unlock_luks() {
     udevadm wait --timeout=30 "/dev/mapper/${name}"
 
     return 0
+)
+
+function unlock_root_luks() {
+    local device="$1" name="$2" arg uuid= header= options=
+    shift 2
+
+    for arg in "$@"; do
+        if [[ "$arg" == rd.luks.name=*="$name" ]]; then
+            uuid="${arg#rd.luks.name=}"
+            uuid="${uuid%=*}"
+            break
+        fi
+    done
+
+    if [[ -n "$uuid" ]]; then
+        for arg in "$@"; do
+            case "$arg" in
+                "rd.luks.options=$uuid="*)
+                    options="${arg#*=*=}"
+                    if [[ "$options" =~ (^|,)header=([^,]+) ]]; then
+                        header="${BASH_REMATCH[2]}"
+                    fi
+                    ;;
+            esac
+        done
+    fi
+
+    unlock_luks "$device" "$name" "$header" "$uuid"
 }
 
 function mount_sysroot() {
     local device flags fstype
-    local luks_device luks_name
+    local luks_device luks_name kparam
+    local -a cmdline
+    read -r -a cmdline < /proc/cmdline
 
     # First try to unlock LUKS if exists
-    while read -r kparam; do
+    for kparam in "${cmdline[@]}"; do
         case "$kparam" in
             cryptdevice=*:*|rd.luks.cryptdevice=*:*)
                 luks_device="${kparam#*=}"
@@ -86,17 +146,17 @@ function mount_sysroot() {
                 luks_name="${kparam#*=}"
                 luks_name="${luks_name#*:}"
                 luks_name="${luks_name%%:*}"
-                if ! unlock_luks "${luks_device}" "${luks_name}"; then
+                if ! unlock_root_luks "$luks_device" "$luks_name" "${cmdline[@]}"; then
                     echo "Failed to unlock LUKS device" >&2
                     return 1
                 fi
                 ;;
             *) ;;
         esac
-    done < <(cat /proc/cmdline | tr " " "\n")
+    done
 
     # Then try to parse root params
-    while read -r kparam; do
+    for kparam in "${cmdline[@]}"; do
         case "$kparam" in
             root=*)
                 device="$(parse_root "${kparam#*=}")"
@@ -109,7 +169,7 @@ function mount_sysroot() {
                 ;;
             *) ;;
         esac
-    done < <(cat /proc/cmdline | tr " " "\n")
+    done
 
     if [[ -z "${device:-}" || ! -b "${device:-}" ]]; then
         echo "Failed to detect root device for mount" >&2
