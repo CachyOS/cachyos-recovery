@@ -273,7 +273,7 @@ function is_signing_needed() {
         esac
     done < <(sbctl list-enrolled-keys || true)
 
-    if ((keys != 3)); then
+    if ((keys < 2)); then
         echo "No keys enrolled, skipping signing..."
         return 1
     fi

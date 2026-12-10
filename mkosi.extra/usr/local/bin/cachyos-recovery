@@ -692,7 +692,7 @@ function is_signing_needed() {
         esac
     done < <(chroot "${chroot}" sbctl list-enrolled-keys || true)
 
-    if ((keys != 3)); then
+    if ((keys < 2)); then
         info "No keys enrolled, skipping signing..."
         return 1
     fi
