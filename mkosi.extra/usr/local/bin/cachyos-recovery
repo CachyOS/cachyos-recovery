@@ -323,7 +323,7 @@ function boot_btrfs_snapshot() {
 
     cmdline="$(cat /proc/cmdline \
         | tr ' ' '\n' \
-        | sed -e 's|^rw$|ro|g' \
+        | sed -e 's|^rw$|ro|g' -e '/^rd\.luks=0$/d' \
         -e "s|^rootflags=.*$|rootflags=subvolid=${snapshot}|g" \
         | tr '\n' ' '
     )"
