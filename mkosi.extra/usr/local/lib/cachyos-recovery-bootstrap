@@ -18,19 +18,26 @@ set -euo pipefail
 
 function parse_root() {
     local root="$1"
-    local device
+    local device tag
 
     case "${root}" in
         UUID=*|PARTUUID=*|LABEL=*|PARTLABEL=*)
-            device="$(findfs "$root")"
+            if ! device="$(findfs "$root" 2>/dev/null)"; then
+                tag="${root%%=*}"
+                device="/dev/disk/by-${tag,,}/${root#*=}"
+            fi
             ;;
         /dev/*)
             device="${root}"
             ;;
-        *);;
+        *)
+            return 1
+            ;;
     esac
 
-    echo "${device:-}"
+    # LVM autoactivation can finish after udev settles.
+    udevadm wait --timeout=30 "$device" || return 1
+    readlink -e "$device"
 }
 
 function unlock_luks() {
