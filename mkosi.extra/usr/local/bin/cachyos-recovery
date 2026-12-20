@@ -724,6 +724,11 @@ function regenerate_boot_files() {
         return 1
     fi
 
+    if [[ -d "${chroot}/var/lib/sbctl" ]] && ! mkdir -p "${boot}/sbctl"; then
+        error "Failed to create sbctl content directory"
+        return 1
+    fi
+
     if ! cp -a -T -- "${chroot}"/boot "${boot}/content"; then
         error "Failed to copy /boot to ${boot}/content"
         return 1
@@ -732,6 +737,13 @@ function regenerate_boot_files() {
     if ! mount_overlay "${boot}/content" "${boot}/overlay" "${chroot}/boot"; then
         error "Failed to create overlay mount for /boot"
         return 1
+    fi
+
+    if [[ -d "${chroot}/var/lib/sbctl" ]]; then
+        if ! mount_overlay "${chroot}/var/lib/sbctl" "${boot}/sbctl" "${chroot}/var/lib/sbctl"; then
+            error "Failed to create overlay mount for /var/lib/sbctl"
+            return 1
+        fi
     fi
 
     # Fixes annoying fontconfig cache errors if mkinitcpio config has plymouth
@@ -769,6 +781,14 @@ function regenerate_boot_files() {
         error "Failed to unmount cache directory for mkinitcpio"
         umount "${chroot}/boot" || error "Failed to unmount /boot overlay"
         return 1
+    fi
+
+    if [[ -d "${chroot}/var/lib/sbctl" ]]; then
+        if ! umount "${chroot}/var/lib/sbctl"; then
+            error "Failed to unmount sbctl directory for mkinitcpio"
+            umount "${chroot}/boot" || error "Failed to unmount /boot overlay"
+            return 1
+        fi
     fi
 
     if ! umount "${chroot}/boot"; then
@@ -1000,6 +1020,14 @@ function rollback_btrfs_snapshot() {
                 umount "${boot}/overlay" 2>/dev/null && rmdir "${boot}/overlay" 2>/dev/null || true
             else
                 rmdir "${boot}/overlay" 2>/dev/null || true
+            fi
+        fi
+
+        if [[ -d "${boot}/sbctl" ]]; then
+            if mountpoint -q "${boot}/sbctl" 2>/dev/null; then
+                umount "${boot}/sbctl" 2>/dev/null && rmdir "${boot}/sbctl" 2>/dev/null || true
+            else
+                rmdir "${boot}/sbctl" 2>/dev/null || true
             fi
         fi
 
