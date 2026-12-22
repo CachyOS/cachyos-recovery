@@ -29,6 +29,7 @@ declare -r SYSTEM_REBOOT_DESC=$'Reboot the system'
 declare -r SYSTEM_CHROOT_LABEL=$'Chroot into target system'
 declare -r SYSTEM_CHROOT_DESC=$'This allows you to get into your system to fix things on your own. Only for expert users. To exit from chroot use Ctrl+] for three times.'
 declare -r RECOVERY_HEADER=$'Welcome to the CachyOS recovery menu!\nIf you are here, your system is probably broken, right? :(\nHow I can help you?\n\nTip: If you want to change your keyboard layout use Alt+Shift shortcut'
+declare -r NO_BOOTLOADER_PROMPT=$'Bootloader configuration could not be updated.\nYou may need to update your boot entries manually before rebooting.\nDo you still want to continue snapshot rollback?'
 
 ## Colors
 
@@ -509,8 +510,10 @@ function regenerate_bootloader_config() {
             return 1
         }
     else
-        error "Failed to detect bootloader and update its configuration"
-        return 1
+        info "Failed to detect bootloader and update its configuration"
+        if ! ask_yes_no "$NO_BOOTLOADER_PROMPT"; then
+            return 1
+        fi
     fi
 
     return 0
