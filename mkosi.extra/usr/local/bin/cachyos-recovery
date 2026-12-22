@@ -72,7 +72,7 @@ function ask_yes_no(){
 
     while ! printf '%s' "${answer}" | grep -q '^\([Yy]\(es\)\?\|[Nn]\(o\)\?\)$'; do
         printf '%s' "${question} [Y]es/[N]o: "
-        read -r answer
+        read -r answer || return 1
     done
 
     if printf '%s' "${answer}" | grep -q '^[Nn]\(o\)\?$'; then
