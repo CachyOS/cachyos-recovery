@@ -19,6 +19,121 @@ function is_efi() {
     [[ -d /sys/firmware/efi/efivars ]]
 }
 
+function detached_luks_device() {
+    local selector="$1" device
+
+    case "$selector" in
+        UUID=*|PARTUUID=*|LABEL=*|PARTLABEL=*)
+            device="$(blkid -c /dev/null -t "$selector" -o device)" || return 1
+            ;;
+        /dev/*)
+            device="$selector"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    [[ "$device" != *$'\n'* && -b "$device" ]] || return 1
+    printf '%s\n' "$device"
+}
+
+# Preserve the systemd parameters needed to reopen a detached LUKS root.
+# Return 1 for a regular header, 2 for an invalid detached configuration.
+function detached_luks_cmdline() {
+    local name="$1" cmdline="$2"
+    local arg uuid= data= header= luks_options= option
+    local -a luks_args
+    local data_device header_device data_partuuid header_partuuid
+    local header_path header_selector fsroot mountpoint resolved mounted=0
+    local -a args
+
+    read -r -a args <<< "$cmdline"
+    for arg in "${args[@]}"; do
+        if [[ "$arg" == rd.luks.name=*="${name}" ]]; then
+            uuid="${arg#rd.luks.name=}"
+            uuid="${uuid%=*}"
+            break
+        fi
+    done
+    [[ "$uuid" =~ ^[[:xdigit:]-]+$ ]] || return 1
+
+    for arg in "${args[@]}"; do
+        case "$arg" in
+            "rd.luks.data=$uuid="*) data="${arg#*=*=}" ;;
+            "rd.luks.options=$uuid="*) luks_options="${arg#*=*=}" ;;
+        esac
+    done
+    IFS=, read -r -a luks_args <<< "$luks_options"
+    for option in "${luks_args[@]}"; do
+        [[ "$option" == header=* ]] || continue
+        if [[ -n "$header" || "$luks_options" == *\\* ]]; then
+            echo "Expected one unescaped detached LUKS header option" >&2
+            return 2
+        fi
+        header="$option"
+    done
+    [[ -n "$header" ]] || return 1
+
+    if [[ ! "$header" =~ ^header=(/[^,:[:space:]]+):([^,:[:space:]]+)$ ]]; then
+        echo "Expected a detached LUKS header file on a separate partition" >&2
+        return 2
+    fi
+    header_path="${BASH_REMATCH[1]}"
+    header_selector="${BASH_REMATCH[2]}"
+
+    if ! data_device="$(detached_luks_device "$data")" ||
+       ! header_device="$(detached_luks_device "$header_selector")"; then
+        echo "Detached LUKS data and header selectors must each identify one block device" >&2
+        return 2
+    fi
+
+    if ! lsblk -nr -o TYPE,NAME "$data_device" | grep -Fx "crypt $name" >/dev/null; then
+        echo "Detached LUKS data partition does not back the active mapper $name" >&2
+        return 2
+    fi
+
+    if [[ "$(blkid -p -s TYPE -o value -- "$header_device")" != vfat ]]; then
+        echo "The Recovery LUKS header partition must use VFAT" >&2
+        return 2
+    fi
+
+    while read -r fsroot mountpoint; do
+        [[ "$fsroot" == / ]] || continue
+        mounted=1
+        if resolved="$(realpath -e -- "${mountpoint%/}$header_path")" &&
+           [[ "$resolved" == "${mountpoint%/}/"* && -f "$resolved" ]]; then
+            if [[ "$(cryptsetup luksUUID "$resolved")" != "$uuid" ]]; then
+                echo "Detached LUKS header UUID does not match the root mapper" >&2
+                return 2
+            fi
+            mounted=0
+            break
+        fi
+    done < <(findmnt -ln -o FSROOT,TARGET --source "$header_device")
+    if (( mounted )); then
+        echo "Detached LUKS header file is missing or outside its mounted filesystem" >&2
+        return 2
+    fi
+
+    data_partuuid="$(lsblk -dnro PARTUUID "$data_device")"
+    header_partuuid="$(lsblk -dnro PARTUUID "$header_device")"
+    if [[ ! "$data_partuuid" =~ ^[[:xdigit:]-]+$ || ! "$header_partuuid" =~ ^[[:xdigit:]-]+$ ]]; then
+        echo "Detached LUKS data and header devices must have partition UUIDs" >&2
+        return 2
+    fi
+
+    if ! detached_luks_device "PARTUUID=$data_partuuid" >/dev/null ||
+       ! detached_luks_device "PARTUUID=$header_partuuid" >/dev/null; then
+        echo "Detached LUKS partition UUIDs must be unique" >&2
+        return 2
+    fi
+
+    luks_options="${luks_options/"$header"/"header=$header_path:PARTUUID=$header_partuuid"}"
+    printf 'cryptdevice=PARTUUID=%s:%s rd.luks.name=%s=%s rd.luks.data=%s=/dev/disk/by-partuuid/%s rd.luks.options=%s=%s rd.luks=0' \
+        "$data_partuuid" "$name" "$uuid" "$name" "$uuid" "$data_partuuid" "$uuid" "$luks_options"
+}
+
 # From systemd-boot-manager
 function generate_cmdline() {
     local srcdev \
@@ -27,10 +142,15 @@ function generate_cmdline() {
         srcdev_fsroot \
         root_fstype \
         cryptdevice_uuid \
+        cryptdevice \
+        detached_options \
+        detached_status \
         zpool \
         zpool_device \
         top_level_uuid \
-        options \
+        scan_device \
+        root_arg \
+        options= \
         keymap
 
     srcdev="$(findmnt -vno SOURCE /)"
@@ -45,16 +165,16 @@ function generate_cmdline() {
     fi
 
     if [[ -n "$srcdev_uuid" ]]; then
-        options="root=UUID=${srcdev_uuid}"
+        root_arg="root=UUID=${srcdev_uuid}"
     elif [[ -n "$srcdev_partuuid" ]]; then
-        options="root=PARTUUID=${srcdev_partuuid}"
+        root_arg="root=PARTUUID=${srcdev_partuuid}"
     else
-        options="root=${srcdev}"
+        root_arg="root=${srcdev}"
     fi
 
     case "${root_fstype}" in
         zfs)
-            options="zfs=${srcdev}"
+            root_arg="zfs=${srcdev}"
             ;;
         btrfs)
             options+=" rootflags=subvol=${srcdev_fsroot}"
@@ -69,18 +189,33 @@ function generate_cmdline() {
         top_level_uuid="$(lsblk -no UUID "${zpool_device}")"
     fi
 
+    scan_device="/dev/disk/by-uuid/$top_level_uuid"
+    if [[ "$root_fstype" != zfs && -b "$srcdev" ]]; then
+        scan_device="$srcdev"
+    fi
+
     while read -r devname devtype; do
         if [[ "$devtype" = "crypt" ]]; then
-            cryptdevice_uuid="$(blkid -o value -s UUID \
-                "$(cryptsetup status "${devname}" \
-                    | grep device \
-                    | awk '{print $2}'
-                )"
-            )"
-            options+=" cryptdevice=UUID=${cryptdevice_uuid}:${devname} rd.luks.name=${cryptdevice_uuid}=${devname}"
+            if detached_options="$(detached_luks_cmdline "$devname" "$(</proc/cmdline)")"; then
+                # The data device can expose the filesystem UUID after OPAL unlock.
+                root_arg="root=$srcdev"
+                options+=" $detached_options"
+            else
+                detached_status=$?
+                if (( detached_status != 1 )); then
+                    return 1
+                fi
+                cryptdevice="$(cryptsetup status "${devname}" | awk '$1 == "device:" { print $2 }')"
+                if ! cryptdevice_uuid="$(blkid -o value -s UUID -- "$cryptdevice")" ||
+                   [[ -z "$cryptdevice_uuid" ]]; then
+                    echo "Cannot identify the LUKS header for $devname" >&2
+                    return 1
+                fi
+                options+=" cryptdevice=UUID=${cryptdevice_uuid}:${devname} rd.luks.name=${cryptdevice_uuid}=${devname}"
+            fi
             break
         fi
-    done < <(lsblk -nslo NAME,TYPE /dev/disk/by-uuid/"${top_level_uuid}" 2>/dev/null)
+    done < <(lsblk -nslo NAME,TYPE "$scan_device" 2>/dev/null)
 
     if keymap="$(grep -Pox "KEYMAP=\K(.*)" /etc/vconsole.conf | tail -n1 2>/dev/null)"; then
         if [[ -n "$keymap" && "$keymap" != "(unset)" ]]; then
@@ -88,7 +223,7 @@ function generate_cmdline() {
         fi
     fi
 
-    echo "${options}"
+    echo "${root_arg}${options}"
 }
 
 function find_recovery_entry() {
@@ -339,6 +474,21 @@ function install_recovery_efi() {
         return 1
     fi
 
+    if ! cmdline="$(generate_cmdline)" || [[ -z "$cmdline" ]]; then
+        echo "Failed to generate recovery kernel command line" >&2
+        return 1
+    fi
+
+    if [[ " $cmdline " == *" rd.luks=0 "* ]] &&
+       ! ukify inspect "$source" --json=short | python -c '
+import json, sys
+cmdline = json.load(sys.stdin).get(".cmdline", {}).get("text", "")
+sys.exit("cachyos-recovery.detached-luks=1" not in cmdline.split())
+'; then
+        echo "This Recovery image does not support detached LUKS headers" >&2
+        return 1
+    fi
+
     if [[ ! -d "${esp}/EFI/Linux" ]]; then
         mkdir -p "${esp}/EFI/Linux"
     fi
@@ -359,11 +509,6 @@ function install_recovery_efi() {
 
     if ! mkdir -p "${target}.extra.d"; then
         echo "Failed to create addon directory for CachyOS recovery" >&2
-        return 1
-    fi
-
-    if ! cmdline="$(generate_cmdline)" || [[ -z "$cmdline" ]]; then
-        echo "Failed to generate recovery kernel command line" >&2
         return 1
     fi
 
@@ -479,12 +624,8 @@ EOF
 function create_grub_entry_bios() {
     local initrd="${1}"
     local vmlinuz="${2}"
-    local cmdline uuid fstype subvol=""
-
-    if ! cmdline="$(generate_cmdline)" || [[ -z "$cmdline" ]]; then
-        echo "Failed to generate recovery kernel command line" >&2
-        return 1
-    fi
+    local cmdline="$3"
+    local uuid fstype subvol=""
 
     if ! uuid="$(findmnt -no UUID /)"; then
         echo "Failed to get UUID of root" >&2
@@ -521,13 +662,22 @@ EOF
 }
 
 function install_recovery_bios() {
-    local initrd vmlinuz
+    local initrd vmlinuz cmdline
 
     initrd="/usr/lib/cachyos-recovery/cachyos-recovery.initrd"
     vmlinuz="/usr/lib/cachyos-recovery/cachyos-recovery.vmlinuz"
 
     if ! [[ -s "$initrd"  && -s "$vmlinuz" ]]; then
         echo "Failed to find initrd images" >&2
+        return 1
+    fi
+
+    if ! cmdline="$(generate_cmdline)" || [[ -z "$cmdline" ]]; then
+        echo "Failed to generate recovery kernel command line" >&2
+        return 1
+    fi
+    if [[ " $cmdline " == *" rd.luks=0 "* ]]; then
+        echo "Detached LUKS headers require a Recovery UKI" >&2
         return 1
     fi
 
@@ -551,7 +701,7 @@ function install_recovery_bios() {
     fi
 
     if [[ -d /etc/grub.d && -d /boot/grub/i386-pc ]]; then
-        if ! create_grub_entry_bios "$target_initrd" "$target_vmlinuz"; then
+        if ! create_grub_entry_bios "$target_initrd" "$target_vmlinuz" "$cmdline"; then
             echo "Failed to create GRUB entry" >&2
         fi
     fi
